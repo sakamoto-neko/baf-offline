@@ -1,0 +1,111 @@
+BURST A FEVER OFFLINE MOD - TECHNICAL NOTES
+==========================================
+
+Addresses are virtual addresses in the unpacked baf.bin (image base
+0x400000). baf.bin is ASProtect-packed; the launcher waits for the stub to
+unpack the code before patching.
+
+
+SOURCE FILES
+------------
+baf_offline_server.py   Local game server (TCP 3232). Single file, no
+                        dependencies. Every packet is logged to
+                        baf_server.log.
+baf_launcher.py         Starts baf.bin and patches it in memory with
+                        Read/WriteProcessMemory (Windows ctypes). Code caves
+                        are allocated with VirtualAllocEx below 2 GB.
+baf_exe_strings.json    Exe string table: [address, original GBK hex,
+                        English, "inplace" | "reloc", [reference sites]].
+                        "inplace" strings fit and are overwritten;
+                        "reloc" strings are written to a new block and
+                        every listed reference is repointed.
+baf_datas_tool.py       Datas.sac / Datas.sai tool: list, extract,
+                        extract-text, repack (appends files to Datas.sac
+                        and rewrites the index).
+translation_tables/     Song/artist titles (songs_tr.py) and UI text,
+                        item names and tips (ui_tr.py) used to build the
+                        English data files.
+tools/bfncrypt.py       .bfn chart key recovery helper.
+tools/sai.py            Minimal Datas.sai index reader.
+tools/Extract_*.bat     Copy UI text / note skins out of Datas.sac
+                        (place next to baf.bin to use).
+
+
+FILE FORMATS
+------------
+Datas.sai / Datas.sac
+  sai: "SDO\0", i32 count, i32 names size, i32 unknown, then count x 16-byte
+  records (id, size, offset, name offset) and the name table, both
+  encrypted with an LCG (key 0x7C53F961, multiplier 0x3D09, byte = k>>16,
+  subtract to decrypt). sac holds the raw files.
+
+music\BfnList.dat
+  u16 count, then 0x2F0-byte records: +0 file name, +0x1C4 song id,
+  +0x1CC genre, +0x1D0 BPM (float), +0x1D8 3 x u16 levels.
+
+.bfn charts
+  XOR with a fixed key (KEY_BFM in the server), then an LCG keystream
+  (multiplier 0x4CE3, 24-bit state). The key is recovered from the known
+  header start (song id, "bn"). Header 0x12C bytes: +0x10 BPM, +0x34
+  measure counts, +0x40 package counts, +0x11C 3 section offsets + end.
+  Packages: i32 measure, u16 channel, u16 count, count x 4-byte events
+  (ch 0 measure length, ch 1 BPM, ch 2.. lanes, higher = BGM).
+  The server sends packet 3033 with the key and checksum so the client
+  can open the chart; the charts themselves are not modified.
+
+
+PROTOCOL NOTES (server)
+-----------------------
+1000/1001  Login. Account/password are XOR-obfuscated with two keys; the
+           body ends "password\0 \0" so the last two bytes give both keys.
+           1001 result -1 = "Account does not exist or wrong password!".
+           Login tail offsets (client globals): [0] gender, [2:6] G
+           (65BCBC), [6:10] M (65BCC0), [10:14] level 0-based (65BCC4),
+           [30:34] EXP (65BCD8), [38:42] Game Trial missions cleared
+           (65BCE0, also picks the rank icon).
+1029/1030  User Info: i32 level (0-based) then missions cleared (icon).
+2004/2006  Create room; 2006 echoes the room mode (team byte 2 = trial).
+2005       Announce room to the lobby list; 2007 (i32 id) removes it. The
+           server sends 2007 after the client is back in the lobby (on its
+           2000 request).
+3033       Chart unlock block. 3040/3041 load done / start.
+3036/3069  Song end (normal / Game Trial) -> 3052, 3037/3038 results.
+3050/3051  Game Trial start.
+3065/3066  Back during a song -> 3066 result 0 (straight to the room).
+7000-7003  Bag list / wear / result; u16 uid < 11 = equipped slot,
+           >= 60000 = "None" item. 2031 equip update, 2030 money.
+8002/8003  Buy.
+Equipment slots: 0 head, 1 hair, 2 upper, 3 under, 4 hands, 5 shoes,
+10 instrument. DRESS.XML types: 0-5 clothing, 6 set, 7 drum, 8 guitar,
+9 bass, 10 keyboard, 12 mic.
+
+
+LAUNCHER PATCHES
+----------------
+English text     baf_exe_strings.json (478 strings).
+Song title       Title bar uses the song list name, not the chart's.
+Long notes       Sites 0x4ED601, 0x4ED635, 0x4ED708, 0x4ED760 (jge -> jmp),
+                 plus a cave on judge jump-table entry 0x4EDFEC+5*4 so
+                 missed / released long notes are hidden.
+Web boxes        0x442B87: OffsetRect call replaced by a cave that gives
+                 the browser control an empty rectangle.
+Tempo list       0x4F5F9A. When a tempo change lands on the same tick as
+                 the last tempo point, the game frees that point and
+                 appends a new one, but the playback cursor (list+4) can
+                 still point at the freed node. Charts with a tempo change
+                 at tick 0 (Super Dancer, Wedding March 7-key, ...) then
+                 read freed memory: random freeze or 34 instant misses
+                 when the lead-in ends. The patch updates the point in
+                 place (lea esi,[esp+8]; lea edi,[edx+8]; movsd x3; ...).
+Level tag        0x4DDE69: the room "[NN]name" tag drew only two digits;
+                 a cave draws three when the level is 100 or more.
+
+
+DATA CHANGES (Datas_mod)
+------------------------
+- UI XML/INI: English text, Tahoma instead of SimSun.
+- DRESS.XML / _DRESS.XML: Western Style Top (6018) and Trendy Shadow
+  (6501) moved to the upper slot (type 2); "None" guitar (990014) and
+  keyboard (990016) items added.
+- UI\CHALLENGE\WIN_MISSION\MISSION_0\2.TGA: the original lacked the WIN
+  graphic for the first mission.
